@@ -1,0 +1,95 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: flashmall-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: flashmall
+      POSTGRES_USER: flashmall
+      POSTGRES_PASSWORD: flashmall_pwd
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flashmall -d flashmall"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: flashmall-redis
+    ports:
+      - "6381:6379"
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.2
+    container_name: flashmall-es
+    ports:
+      - "9200:9200"
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms256m -Xmx256m
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 20
+    restart: unless-stopped
+
+  flashmall-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: flashmall-api
+    ports:
+      - "8002:8002"
+    environment:
+      - APP_ENV=prod
+      - DATABASE_URL=postgresql+psycopg2://flashmall:flashmall_pwd@postgres:5432/flashmall
+      - REDIS_URL=redis://redis:6379/0
+      - ES_URL=http://elasticsearch:9200
+      - ES_INDEX=flashmall_products
+      - LLM_API_KEY=${LLM_API_KEY:-}
+      - LLM_BASE_URL=${LLM_BASE_URL:-https://api.deepseek.com/v1}
+      - LLM_MODEL=${LLM_MODEL:-deepseek-chat}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+    restart: unless-stopped
+
+  flashmall-ui:
+    build:
+      context: .
+      dockerfile: ui/Dockerfile
+    container_name: flashmall-ui
+    ports:
+      - "8503:8503"
+    environment:
+      - API_BASE_URL=http://flashmall-api:8002
+    depends_on:
+      - flashmall-api
+    restart: unless-stopped
+
+volumes:
+  pg_data:
+  redis_data:
+  es_data:
