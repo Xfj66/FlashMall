@@ -1,8 +1,8 @@
-# FlashMall
+# FlashMall — MCP & Context-Engineering E-Commerce Shopping Agent Platform
 
-**A high-reliability e-commerce transaction engine with a multi-turn LLM shopping-guide agent.**
+**A high-reliability e-commerce transaction engine with an MCP-driven, context-engineered multi-turn shopping-guide agent.**
 
-FlashMall is a full-stack reference system that pairs hard distributed-systems guarantees (idempotent checkout, optimistic-lock stock deduction, transactional outbox) with a LangGraph-based conversational shopping assistant that can search, compare, bundle for discounts, and place orders behind a human-in-the-loop confirmation gate.
+FlashMall is a full-stack reference system that pairs hard distributed-systems guarantees (idempotent checkout, optimistic-lock stock deduction, transactional outbox) with a LangGraph-based conversational shopping assistant. The agent discovers and calls its tools over a **standard JSON-RPC 2.0 MCP server/client** and manages long conversations through a **four-tier priority token-budget ContextManager**, so it can search, compare, bundle for discounts, and place orders behind a human-in-the-loop confirmation gate without context bloat or cross-category pollution.
 
 It runs offline out of the box (SQLite + in-memory search + local cache) and scales to a real 5-container stack (PostgreSQL 16 · Redis 7.4 · Elasticsearch 8.15 · FastAPI · Streamlit).
 
@@ -19,6 +19,8 @@ It runs offline out of the box (SQLite + in-memory search + local cache) and sca
 | **Promotion engine** | Global best-combination coupon solver: stackable groups, cross-group stacking, exclusive-coupon comparison, and "spend-more-to-save-more" add-on suggestions. |
 | **Shopping agent** | LangGraph `StateGraph` + `MemorySaver`: multi-turn slot inheritance, category-switch reset, comparison, cart/coupon bundling, and HITL order confirmation via `interrupt`. |
 | **Loop guard** | Tool-call dead-loop protection: per-turn call budget circuit breaker + duplicate-call deduplication by canonical signature. |
+| **MCP server & client** | Standard **JSON-RPC 2.0** MCP protocol: `initialize`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, with spec-compliant error codes (e.g. `-32601`). Exposes 5 tools and 3 resources; the agent discovers and calls tools dynamically over the client instead of hard-coding them. |
+| **Context engineering** | Four-tier priority token budget (system prompt / current request / recent turns / folded history) under a hard **900-token** cap, progressive tool-output pruning (compact cards), and cross-category window isolation — 88%+ token reduction over 10 turns with zero category pollution. |
 
 ---
 
@@ -77,8 +79,12 @@ FlashMall/
 │   ├── search/hybrid_search.py    # BM25 + vector RRF, facets, synonym expansion, rerank
 │   ├── sync/outbox_relay.py       # transactional outbox relay + product cache
 │   ├── trade/                     # cart · promotion solver · idempotent checkout
-│   ├── agent/                     # LangGraph shopping agent + tool loop guard
-│   └── api/                       # FastAPI app + schemas
+│   ├── mcp/protocol.py            # JSON-RPC 2.0 MCP server + client (tools/resources)
+│   ├── agent/
+│   │   ├── shopping_agent.py      # LangGraph agent (tool discovery over MCP client)
+│   │   ├── context_manager.py     # 4-tier token budget · pruning · category isolation
+│   │   └── loop_guard.py          # tool-call circuit breaker + dedupe
+│   └── api/                       # FastAPI app + schemas (+ /mcp/rpc endpoint)
 ├── ui/                            # Streamlit marketplace & shopping workbench
 ├── evals/                         # search-outbox, trade, and 30-task agent benchmarks
 └── tests/                         # unit + FastAPI end-to-end tests
@@ -134,24 +140,26 @@ With no PostgreSQL/Redis/ES running, `/health` reports `db_mode: sqlite_memory`,
 | `GET` | `/api/v1/orders` | List orders |
 | `POST` | `/api/v1/agent/chat` | Multi-turn shopping agent |
 | `POST` | `/api/v1/agent/confirm` | Resume a HITL order confirmation |
-| `GET` | `/api/v1/metrics` | Outbox / checkout / agent telemetry |
+| `POST` | `/mcp/rpc` | **MCP JSON-RPC 2.0 endpoint** (`initialize` / `tools/list` / `tools/call` / `resources/read`) |
+| `GET` | `/api/v1/mcp/tools` | List MCP-exposed tool schemas (convenience view) |
+| `GET` | `/api/v1/metrics` | Outbox / checkout / agent / MCP / context telemetry |
 
 ---
 
 ## Evaluation summary
 
-All numbers are reproduced from the offline fallback benchmark scripts in `evals/` (see reproduce commands below).
+All numbers are reproduced from the five benchmark scripts in `evals/` (see reproduce commands below).
 
 **Hybrid search** — 40 natural-language queries, no facet filters, all 30 products competing:
 
 | Configuration | Recall@5 | NDCG@5 | MRR@5 |
 | :--- | :---: | :---: | :---: |
-| Keyword BM25 (baseline) | 95.00% | 92.83% | 92.08% |
-| + slang synonym expansion | 97.50% | 92.89% | 91.25% |
-| + 256-d vector recall (RRF) | 100.00% | 91.79% | 88.96% |
-| **+ business / phrase rerank (Full Hybrid)** | **100.00%** | **95.70%** | **94.25%** |
+| Keyword BM25 (baseline) | 97.50% | 93.51% | 92.25% |
+| + slang synonym expansion | 100.00% | 95.48% | 93.96% |
+| + 256-d vector recall (RRF) | 100.00% | 93.21% | 90.83% |
+| **+ business / phrase rerank (Full Hybrid)** | **100.00%** | **96.62%** | **95.50%** |
 
-**Outbox sync** — 30 price changes + cache invalidation: **100% (30/30)** DB↔ES consistency, P50 **28 ms**, P99 **32 ms**.
+**Outbox sync** — 30 price changes + cache invalidation: **100% (30/30)** DB↔ES consistency, P50 **1008 ms**, P99 **1027 ms** (dominated by the Elasticsearch ~1 s refresh interval in the live stack).
 
 **Checkout reliability:**
 
@@ -161,7 +169,19 @@ All numbers are reproduced from the offline fallback benchmark scripts in `evals
 | 100 concurrent identical idempotency keys | 1 order, 99 replays, stock −1 |
 | 80 concurrent buyers vs 20 units | 20 sold, 60 rejected, 0 oversold |
 
-**Shopping agent** — 30-task end-to-end suite: **29/30 (96.67%)**, HITL unauthorized orders prevented: **0 leaks**.
+**Shopping agent** — 30-task end-to-end suite: **30/30 (100%)**, HITL unauthorized orders prevented: **0 leaks**. (The last remaining failure from the previous version — a category-disambiguation case — is now fixed by trailing-head-noun category resolution.)
+
+**MCP protocol & context engineering** — 10-turn, 3-category long conversation:
+
+| Dimension | Result |
+| :--- | :---: |
+| MCP JSON-RPC 2.0 compliance (6 checks) | **6/6 (100%)** — 5 tools / 3 resources |
+| Context token compression over 10 turns | 29090 → 3357 tokens (**−88.46%**) |
+| Token hard-budget compliance (≤900 tok) | **10/10 (100%)** |
+| Progressive tool-output pruning (compact cards) | 1703 chars avoided (**−28.06%**) |
+| Cross-category pollution (3 switches) | **0** events (**0.00%**) |
+| Coreference resolution + category disambiguation | **3/3** + disambiguation **True** |
+| HITL confirmation hold at conversation end | **True** (zero unauthorized checkout) |
 
 ---
 
@@ -172,6 +192,7 @@ PYTHONPATH=. python -m pytest tests/ -q
 PYTHONPATH=. PYTHONIOENCODING=utf-8 python -m evals.bench_search_and_outbox
 PYTHONPATH=. PYTHONIOENCODING=utf-8 python -m evals.bench_trade_idempotency
 PYTHONPATH=. PYTHONIOENCODING=utf-8 python -m evals.eval_shopping_agent
+PYTHONPATH=. PYTHONIOENCODING=utf-8 python -m evals.eval_mcp_and_context
 ```
 
 The eval scripts default to the offline fallback so they run without Docker; inside the compose stack the same code paths use PostgreSQL, Elasticsearch, and Redis.

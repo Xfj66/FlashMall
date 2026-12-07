@@ -2,9 +2,10 @@ import json
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, HTTPException, Query
 from sqlalchemy import select
 
+from src.agent.context_manager import ShoppingContextManager
 from src.agent.shopping_agent import FlashMallShoppingAgent
 from src.api.schemas import (
     AgentChatRequest,
@@ -18,6 +19,7 @@ from src.api.schemas import (
 from src.core.config import Settings, get_settings
 from src.db.database import DatabaseManager
 from src.db.models import Order, OrderItem, OutboxEvent, Product
+from src.mcp.protocol import FlashMallMCPClient, FlashMallMCPServer
 from src.search.hybrid_search import HybridProductSearchEngine, ProductSearchFilter
 from src.sync.outbox_relay import OutboxRelayWorker, ProductDetailCache
 from src.trade.cart_service import CartService
@@ -26,7 +28,7 @@ from src.trade.promotion_engine import PromotionEngine
 
 
 class FlashMallContainer:
-    """集中持有 FlashMall 四大阶段核心引擎，便于生命周期托管与测试注入。"""
+    """集中持有 FlashMall 全链路引擎（检索、交易、MCP 协议层、Context 治理与导购 Agent）。"""
 
     def __init__(
         self,
@@ -59,6 +61,15 @@ class FlashMallContainer:
             settings,
             prefer_local_fallback=prefer_local_infra,
         )
+
+        self.mcp_server = FlashMallMCPServer(
+            self.db, self.search, self.promo, self.cart, self.checkout
+        )
+        self.mcp_client = FlashMallMCPClient(self.mcp_server)
+        self.context_manager = ShoppingContextManager(
+            max_context_tokens=900, recent_window_turns=2
+        )
+
         self.agent = FlashMallShoppingAgent(
             self.db,
             self.search,
@@ -66,6 +77,8 @@ class FlashMallContainer:
             self.cart,
             self.checkout,
             settings,
+            mcp_client=self.mcp_client,
+            context_manager=self.context_manager,
             enable_llm_polish=bool(settings.llm_api_key),
         )
 
@@ -98,9 +111,9 @@ def create_app(
             container.shutdown()
 
     app_instance = FastAPI(
-        title="FlashMall High-Reliability E-Commerce & Shopping Guide Agent API",
-        version="0.1.0",
-        description="高可靠电商交易（ES混合分面检索 + Outbox同步 + 最优用券 + 幂等乐观锁）与 LangGraph 多轮导购 Agent 平台",
+        title="FlashMall MCP & Context-Engineered E-Commerce Agent API",
+        version="0.2.0",
+        description="基于 MCP 协议、上下文工程、LangGraph HITL 审批与高可靠交易底座的电商多轮导购 Agent 平台",
         lifespan=lifespan,
     )
 
@@ -120,9 +133,25 @@ def create_app(
             "search_mode": c.search.search_mode,
             "cache_redis_mode": c.product_cache.redis_mode,
             "checkout_redis_mode": c.checkout.redis_mode,
+            "mcp_tools_count": len(c.mcp_client.list_tools()),
+            "context_budget_tokens": c.context_manager.max_context_tokens,
             "llm_polish_enabled": c.agent.enable_llm_polish,
             "catalog_products": c.product_count,
             "active_coupons": c.coupon_count,
+        }
+
+    # ---------------- 0. 标准 MCP JSON-RPC 2.0 协议端点 ----------------
+    @app_instance.post("/mcp/rpc")
+    def mcp_json_rpc(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        c = _c()
+        return c.mcp_server.handle_rpc(payload)
+
+    @app_instance.get("/api/v1/mcp/tools")
+    def list_mcp_tools() -> dict[str, Any]:
+        c = _c()
+        return {
+            "tools": c.mcp_client.list_tools(),
+            "resources": c.mcp_client.list_resources(),
         }
 
     # ---------------- 1. 混合分面检索与 Outbox 商品管理 ----------------
@@ -322,6 +351,8 @@ def create_app(
             "checkout": c.checkout.metrics.snapshot(),
             "shopping_agent": c.agent.metrics.snapshot(),
             "loop_guard": c.agent.loop_guard.metrics.snapshot(),
+            "mcp_protocol": c.mcp_server.metrics.snapshot(),
+            "context_engineering": c.context_manager.metrics.snapshot(),
         }
 
     return app_instance
